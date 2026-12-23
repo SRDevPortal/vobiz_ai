@@ -514,6 +514,8 @@ def _patient_email(patient: str | None) -> str:
 
 
 def _maybe_queue_ai(call):
+	if call.get("source_app") in frappe.get_hooks("vobiz_external_providers", {}):
+		return
 	if not call.transcription_text:
 		return
 	if not getattr(get_settings(), "score_transcripts", 1):

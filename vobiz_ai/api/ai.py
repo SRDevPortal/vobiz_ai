@@ -70,6 +70,8 @@ def _as_text(value) -> str:
 
 def score_call_log(call_log: str):
 	doc = frappe.get_doc("Vobiz Call Log", call_log)
+	if doc.get("source_app") in frappe.get_hooks("vobiz_external_providers", {}):
+		return
 	try:
 		if not doc.transcription_text:
 			doc.ai_status = "Skipped"
