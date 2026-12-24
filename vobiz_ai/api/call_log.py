@@ -160,7 +160,7 @@ def get_lead_call_badges(lead_names=None):
 		return {}
 
 	allowed = []
-	for name in lead_names[:100]:
+	for name in dict.fromkeys(n for n in lead_names[:100] if isinstance(n, str)):
 		try:
 			if _can_read_crm_lead(name):
 				allowed.append(name)
@@ -182,63 +182,45 @@ def get_lead_call_badges(lead_names=None):
 	if cached is not None:
 		return cached
 
+	# Rank once and aggregate only the leads that passed document permissions.
 	rows = frappe.db.sql(
 		"""
-		SELECT
-			crm_lead,
-			COUNT(*) AS total,
+		SELECT crm_lead, COUNT(*) AS total,
 			SUM(CASE WHEN status IN ('Completed', 'Connected', 'Customer Answered', 'Agent Answered', 'In Progress') THEN 1 ELSE 0 END) AS connected,
 			SUM(CASE WHEN status IN ('No Answer', 'Busy', 'Failed', 'Canceled', 'Cancelled') THEN 1 ELSE 0 END) AS missed,
-			MAX(COALESCE(start_time, event_timestamp, modified, creation)) AS latest_query_time
-		FROM `tabVobiz Call Log`
-		WHERE crm_lead IN %(leads)s
+			SUM(CASE WHEN creation > seen_cutoff THEN 1 ELSE 0 END) AS unread_count,
+			MAX(call_time) AS latest_query_time,
+			MAX(CASE WHEN row_num = 1 THEN name END) AS latest_call_log
+		FROM (
+			SELECT log.name, log.crm_lead, log.status, log.creation,
+				COALESCE(log.start_time, log.event_timestamp, log.modified, log.creation) AS call_time,
+				COALESCE(lead.vobiz_calls_seen_at, %(recent_cutoff)s) AS seen_cutoff,
+				ROW_NUMBER() OVER (
+					PARTITION BY log.crm_lead
+					ORDER BY COALESCE(log.start_time, log.event_timestamp, log.modified, log.creation) DESC,
+						log.name DESC
+				) AS row_num
+			FROM `tabVobiz Call Log` log
+			LEFT JOIN `tabCRM Lead` lead ON lead.name = log.crm_lead
+			WHERE log.crm_lead IN %(leads)s
+		) ranked
 		GROUP BY crm_lead
 		""",
-		{"leads": tuple(allowed)},
+		{"leads": tuple(allowed), "recent_cutoff": frappe.utils.add_to_date(frappe.utils.now_datetime(), minutes=-90)},
 		as_dict=True,
 	)
-	unread_counts = _get_unread_call_counts(allowed, seen_at)
-	latest_logs = {}
-	for row in _get_latest_call_logs_by_lead(allowed):
-		if row.crm_lead not in latest_logs:
-			latest_logs[row.crm_lead] = row.name
-
 	out = {}
 	for row in rows:
 		out[row.crm_lead] = {
 			"total": int(row.total or 0),
 			"connected": int(row.connected or 0),
 			"missed": int(row.missed or 0),
-			"notification_count": unread_counts.get(row.crm_lead, 0),
+			"notification_count": int(row.unread_count or 0),
 			"latest_query_time": row.latest_query_time,
-			"latest_call_log": latest_logs.get(row.crm_lead),
+			"latest_call_log": row.latest_call_log,
 		}
 	_cache_set(cache_key, out)
 	return out
-
-
-def _get_latest_call_logs_by_lead(leads: list[str]) -> list:
-	if not leads:
-		return []
-	return frappe.db.sql(
-		"""
-		SELECT name, crm_lead
-		FROM (
-			SELECT
-				name,
-				crm_lead,
-				ROW_NUMBER() OVER (
-					PARTITION BY crm_lead
-					ORDER BY COALESCE(start_time, event_timestamp, modified, creation) DESC
-				) AS row_num
-			FROM `tabVobiz Call Log`
-			WHERE crm_lead IN %(leads)s
-		) ranked
-		WHERE row_num = 1
-		""",
-		{"leads": tuple(leads)},
-		as_dict=True,
-	)
 
 
 def _get_unread_call_counts(leads: list[str], seen_at: dict) -> dict:
