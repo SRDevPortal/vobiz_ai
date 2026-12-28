@@ -7,7 +7,7 @@ import secrets
 import frappe
 
 from vobiz_ai.api.processing import _sync_linked_summaries
-from vobiz_ai.api.utils import as_json, find_by_phone, normalize_phone
+from vobiz_ai.api.utils import find_by_phone, normalize_phone
 
 
 LEAD_CALL_BADGES_CACHE_TTL = 30
@@ -62,6 +62,25 @@ def create_outbound_call_log(
 	return doc
 
 
+def callback_history(raw_callbacks, event: str, payload: dict) -> tuple[str, str]:
+	"""Build both legacy fields from one bounded, serialized history."""
+	try:
+		rows = json.loads(raw_callbacks or "[]")
+	except (ValueError, TypeError):
+		rows = []
+	if not isinstance(rows, list):
+		rows = []
+	safe_payload = dict(payload or {})
+	safe_payload.pop("token", None)
+	safe_payload.pop("cmd", None)
+	rows.append({"event": event, "received_at": frappe.utils.now(), "payload": safe_payload})
+	history = json.dumps(rows[-50:], separators=(",", ":"), default=str)
+	# raw_payload is Long Text. Escape markup in JSON so Frappe's HTML
+	# sanitizer cannot rewrite callback contents during the document save.
+	history = history.replace("<", r"\u003c").replace(">", r"\u003e")
+	return history, '{"callbacks":' + history + '}'
+
+
 def append_callback(call_log: str, event: str, payload: dict) -> None:
 	"""Append history under a row lock without running call lifecycle hooks.
 
@@ -76,20 +95,10 @@ def append_callback(call_log: str, event: str, payload: dict) -> None:
 		)
 		if not result:
 			return
-		try:
-			rows = json.loads(result[0][0] or "[]")
-		except (ValueError, TypeError):
-			rows = []
-		if not isinstance(rows, list):
-			rows = []
-		safe_payload = dict(payload or {})
-		safe_payload.pop("token", None)
-		safe_payload.pop("cmd", None)
-		rows.append({"event": event, "received_at": frappe.utils.now(), "payload": safe_payload})
-		rows = rows[-50:]
+		history, wrapped = callback_history(result[0][0], event, payload)
 		frappe.db.sql(
 			"UPDATE `tabVobiz Call Log` SET raw_callbacks=%s, raw_payload=%s WHERE name=%s",
-			(json.dumps(rows, indent=2, default=str), as_json({"callbacks": rows}), call_log),
+			(history, wrapped, call_log),
 		)
 	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as exc:
 		# execute_job rolls back and retries the whole transaction.
@@ -263,18 +272,40 @@ def recompute_lead_unread_call_alerts():
 	if not meta.get_field("vobiz_call_alert_count"):
 		return {"updated": 0}
 
-	leads = frappe.get_all(
-		"CRM Lead",
-		filters={"name": ["in", frappe.get_all("Vobiz Call Log", filters={"crm_lead": ["is", "set"]}, pluck="crm_lead")]},
-		fields=["name", "vobiz_calls_seen_at"],
-	)
+	# Maintenance job: page distinct links, not the full call history.
+	cursor = ""
 	updated = 0
-	for lead in leads:
-		count = _get_unread_call_counts([lead.name], {lead.name: lead.vobiz_calls_seen_at}).get(lead.name, 0)
-		frappe.db.set_value("CRM Lead", lead.name, "vobiz_call_alert_count", count, update_modified=False)
-		updated += 1
-	frappe.db.commit()
-	frappe.clear_cache(doctype="CRM Lead")
+	while True:
+		page = frappe.db.sql(
+			"""SELECT DISTINCT crm_lead FROM `tabVobiz Call Log`
+			WHERE crm_lead > %s ORDER BY crm_lead LIMIT 200""",
+			(cursor,), pluck=True,
+		)
+		if not page:
+			break
+		cursor = page[-1]
+		leads = frappe.get_all(
+			"CRM Lead", filters={"name": ["in", page]},
+			fields=["name", "vobiz_calls_seen_at", "vobiz_call_alert_count"],
+			order_by="name asc",
+		)
+		seen = {row.name: row.vobiz_calls_seen_at for row in leads}
+		counts = _get_unread_call_counts(list(seen), seen)
+		for lead in leads:
+			count = counts[lead.name]
+			if lead.vobiz_call_alert_count == count:
+				continue
+			# Don't overwrite a newer mark-read or call counter from another worker.
+			frappe.db.sql(
+				"""UPDATE `tabCRM Lead` SET vobiz_call_alert_count=%s
+				WHERE name=%s AND vobiz_calls_seen_at <=> %s
+				AND vobiz_call_alert_count <=> %s""",
+				(count, lead.name, lead.vobiz_calls_seen_at, lead.vobiz_call_alert_count),
+			)
+			if frappe.db.sql("SELECT ROW_COUNT()")[0][0]:
+				frappe.clear_document_cache("CRM Lead", lead.name)
+				updated += 1
+		frappe.db.commit()
 	return {"updated": updated}
 
 

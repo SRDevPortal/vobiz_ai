@@ -75,6 +75,30 @@ def parse_dt(value: Any):
 		return None
 
 
+def apply_recording_duration(call, payload: dict, *, allow_duration=False) -> None:
+	"""Keep exact provider milliseconds and rounded seconds for the same recording."""
+	keys = ("recording_duration_ms", "RecordingDurationMs", "recording_duration", "RecordingDuration")
+	if allow_duration:
+		keys += ("duration",)
+	for key in keys:
+		value = payload.get(key)
+		if isinstance(value, bool):
+			continue
+		explicit_ms = key in keys[:2]
+		try:
+			ms = round(float(value) * (1 if explicit_ms else 1000))
+		except (TypeError, ValueError, OverflowError):
+			continue
+		if not 0 < ms <= 2147483647:
+			continue
+		# A less precise retry may include only truncated seconds.
+		if not explicit_ms and call.recording_duration_ms and call.recording_duration_ms != call.recording_duration:
+			return
+		call.recording_duration_ms = ms
+		call.recording_duration = round(ms / 1000)
+		return
+
+
 def seconds_to_duration(value: Any) -> int | None:
 	try:
 		if value in (None, ""):

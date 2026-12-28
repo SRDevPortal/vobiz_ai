@@ -6,6 +6,7 @@ import frappe
 
 from vobiz_ai.api import ai
 from vobiz_ai.api.utils import (
+	apply_recording_duration,
 	as_json,
 	create_error,
 	extract_call_key,
@@ -154,7 +155,7 @@ def _update_call_from_payload(call, payload: dict):
 	if payload.get("recording_url"):
 		call.recording_url = payload.get("recording_url")
 		call.recording_channel = payload.get("recording_channel")
-		call.recording_duration_ms = seconds_to_duration(payload.get("recording_duration_ms"))
+		apply_recording_duration(call, payload)
 		call.recording_file_size = str(payload.get("recording_file_size") or "")
 	if payload.get("transcription_text"):
 		new_hash = hash_text(payload.get("transcription_text"))
@@ -307,7 +308,7 @@ def _create_lead(call) -> str:
 	return lead.name
 
 
-def _sync_linked_summaries(call, is_new_call: bool = False):
+def _sync_linked_summaries(call, is_new_call: bool = False, *, pending=None):
 	values = {
 		"vobiz_latest_call_log": call.name,
 		"vobiz_latest_call_time": call.start_time or call.event_timestamp,
@@ -324,17 +325,18 @@ def _sync_linked_summaries(call, is_new_call: bool = False):
 		"vobiz_ai_intent": call.ai_intent,
 		"vobiz_ai_concerns": call.ai_concerns,
 	}
+	patient_count = _get_patient_call_count(call.patient) if call.patient else 0
 	lead_values = {
 		"lead_temperature": call.lead_temperature,
 		"lead_score": call.lead_score,
 		"lead_lan": _detect_transcript_language(call.transcription_text),
 	}
 	patient_values = {
-		"vobiz_call_indicator": _get_patient_hit_indicator(call.patient),
+		"vobiz_call_indicator": f"New Vobiz Hit ({patient_count})" if patient_count else "",
 		"vobiz_lead_temperature": call.lead_temperature,
 		"vobiz_lead_score": call.lead_score,
 		"vobiz_lead_language": _detect_transcript_language(call.transcription_text),
-		"vobiz_call_count": _get_patient_call_count(call.patient),
+		"vobiz_call_count": patient_count,
 	}
 	for doctype, name in (("CRM Lead", call.crm_lead), ("Patient", call.patient)):
 		if not name:
@@ -360,7 +362,10 @@ def _sync_linked_summaries(call, is_new_call: bool = False):
 		else:
 			update.update({k: v for k, v in patient_values.items() if meta.get_field(k) and v not in (None, "")})
 		if update:
-			frappe.db.set_value(doctype, name, update, update_modified=False)
+			if pending is not None:
+				pending.setdefault((doctype, name), {}).update(update)
+			else:
+				frappe.db.set_value(doctype, name, update, update_modified=False)
 
 
 def _lead_call_counts(lead: str, meta) -> dict:
@@ -401,11 +406,6 @@ def _get_patient_call_count(patient: str | None) -> int | None:
 	if not patient:
 		return None
 	return frappe.db.count("Vobiz Call Log", {"patient": patient})
-
-
-def _get_patient_hit_indicator(patient: str | None) -> str:
-	count = _get_patient_call_count(patient) or 0
-	return f"New Vobiz Hit ({count})" if count else ""
 
 
 def _create_or_update_patient_issue(call):
