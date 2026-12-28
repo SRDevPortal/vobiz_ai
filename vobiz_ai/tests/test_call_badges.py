@@ -47,3 +47,27 @@ class BadgeTests(TestCase):
         clear.assert_called_once_with("CRM Lead", "B")
         self.assertEqual(db.sql.call_args_list[1].args[1], (2,"B",None,0))
         self.assertEqual(db.sql.call_args.args[1], ("B",))
+
+    def test_summary_and_lock_contention(self):
+        db = MagicMock()
+        db.sql.return_value = [frappe._dict(crm_lead="A", unread_count=2, latest_query_time="now")]
+        db.get_value.side_effect = [frappe._dict(vobiz_call_alert_count=2), frappe.QueryTimeoutError]
+        with (
+            patch.object(frappe, "db", db),
+            patch.object(frappe, "get_meta"),
+            patch.object(frappe, "get_all", return_value=[frappe._dict(name="A")]),
+            patch.object(frappe.utils, "now_datetime", return_value="2026-12-24 12:00:00"),
+            patch.object(call_log, "_can_read_crm_lead", side_effect=lambda name: name == "A"),
+            patch.object(call_log, "_lead_call_badges_cache_key", return_value="base"),
+            patch.object(call_log, "_cache_get", return_value=None) as cache,
+            patch.object(call_log, "_cache_set"),
+        ):
+            result = call_log.get_lead_call_badges(["A", "B"], "1")
+            cache.assert_called_once_with("base:summary")
+            self.assertEqual(result, {"A": {"notification_count": 2, "latest_query_time": "now"}})
+            self.assertNotIn("ROW_NUMBER", db.sql.call_args.args[0])
+            self.assertEqual(db.sql.call_args.args[1]["leads"], ("A",))
+            self.assertTrue(call_log.mark_lead_calls_read("A")["busy"])
+            self.assertFalse(db.get_value.call_args.kwargs["wait"])
+            db.set_value.assert_not_called()
+            db.commit.assert_not_called()

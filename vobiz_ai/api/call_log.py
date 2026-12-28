@@ -158,7 +158,7 @@ def _cache_set(key: str, value) -> None:
 
 
 @frappe.whitelist()
-def get_lead_call_badges(lead_names=None):
+def get_lead_call_badges(lead_names=None, summary_only=False):
 	if isinstance(lead_names, str):
 		try:
 			lead_names = json.loads(lead_names)
@@ -186,10 +186,36 @@ def get_lead_call_badges(lead_names=None):
 			fields=["name", "vobiz_calls_seen_at"],
 		)
 	}
+	summary_only = bool(frappe.utils.cint(summary_only))
 	cache_key = _lead_call_badges_cache_key(allowed, seen_at)
+	if summary_only:
+		cache_key += ":summary"
 	cached = _cache_get(cache_key)
 	if cached is not None:
 		return cached
+
+	if summary_only:
+		# The Desk list needs neither status totals nor the latest log ID.
+		rows = frappe.db.sql(
+			"""
+			SELECT log.crm_lead,
+				SUM(CASE WHEN log.creation > COALESCE(lead.vobiz_calls_seen_at, %(cutoff)s)
+					THEN 1 ELSE 0 END) AS unread_count,
+				MAX(COALESCE(log.start_time, log.event_timestamp, log.modified, log.creation)) AS latest_query_time
+			FROM `tabVobiz Call Log` log
+			LEFT JOIN `tabCRM Lead` lead ON lead.name = log.crm_lead
+			WHERE log.crm_lead IN %(leads)s
+			GROUP BY log.crm_lead
+			""",
+			{"leads": tuple(allowed), "cutoff": frappe.utils.add_to_date(frappe.utils.now_datetime(), minutes=-90)},
+			as_dict=True,
+		)
+		out = {
+			row.crm_lead: {"notification_count": int(row.unread_count or 0), "latest_query_time": row.latest_query_time}
+			for row in rows
+		}
+		_cache_set(cache_key, out)
+		return out
 
 	# Rank once and aggregate only the leads that passed document permissions.
 	rows = frappe.db.sql(
@@ -318,11 +344,35 @@ def mark_lead_calls_read(lead_name: str | None = None):
 	meta = frappe.get_meta("CRM Lead")
 	if not meta.get_field("vobiz_call_alert_count"):
 		return {"updated": 0}
+	fields = ["vobiz_call_alert_count"]
+	has_seen = bool(meta.get_field("vobiz_calls_seen_at"))
+	if has_seen:
+		fields.append("vobiz_calls_seen_at")
+	lead = frappe.db.get_value("CRM Lead", lead_name, fields, as_dict=True)
+	if not lead:
+		return {"updated": 0}
+	now = frappe.utils.now_datetime()
+	seen = lead.get("vobiz_calls_seen_at")
+	if not lead.vobiz_call_alert_count:
+		cutoff = seen or frappe.utils.add_to_date(now, minutes=-90)
+		if not has_seen or not frappe.db.get_value(
+			"Vobiz Call Log", {"crm_lead": lead_name, "creation": [">", cutoff]}, "name", order_by=None
+		):
+			return {"updated": 0, "already_read": True}
+
+	# A cosmetic update must never queue behind a lead save or clear a newer alert.
+	try:
+		current = frappe.db.get_value(
+			"CRM Lead", lead_name, fields, as_dict=True, for_update=True, wait=False
+		)
+	except frappe.QueryTimeoutError:
+		return {"updated": 0, "busy": True}
+	if current != lead or (seen and frappe.utils.get_datetime(seen) > now):
+		return {"updated": 0, "busy": True}
 	values = {"vobiz_call_alert_count": 0}
-	if meta.get_field("vobiz_calls_seen_at"):
-		values["vobiz_calls_seen_at"] = frappe.utils.now_datetime()
+	if has_seen:
+		values["vobiz_calls_seen_at"] = now
 	frappe.db.set_value("CRM Lead", lead_name, values, update_modified=False)
-	frappe.db.commit()
 	return {"updated": 1}
 
 

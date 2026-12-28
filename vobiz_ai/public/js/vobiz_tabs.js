@@ -36,12 +36,19 @@ function show_vobiz_patient_indicator(frm) {
 }
 
 function mark_vobiz_calls_read(frm) {
-	if (frm.is_new()) return;
+	if (frm.is_new() || frm.__vobiz_marking === frm.doc) return;
+	const doc = frm.doc;
+	const count = doc.vobiz_call_alert_count;
+	frm.__vobiz_marking = doc;
 	frappe.call({
 		method: 'vobiz_ai.api.call_log.mark_lead_calls_read',
-		args: { lead_name: frm.doc.name },
-		callback() {
-			frm.doc.vobiz_call_alert_count = 0;
+		args: { lead_name: doc.name },
+		callback(r) {
+			if (frm.doc !== doc || doc.vobiz_call_alert_count !== count) return;
+			if (r.message?.updated || r.message?.already_read) doc.vobiz_call_alert_count = 0;
+		},
+		always() {
+			if (frm.__vobiz_marking === doc) delete frm.__vobiz_marking;
 		},
 	});
 }

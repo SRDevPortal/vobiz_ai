@@ -21,27 +21,38 @@
 		listview.__vobiz_call_badges_installed = true;
 
 		const previous_refresh = listview.refresh;
+		let timer;
+		function schedule() {
+			clearTimeout(timer);
+			timer = setTimeout(() => render_vobiz_call_badges(listview), 200);
+		}
 		listview.refresh = function() {
-			const result = previous_refresh.apply(listview, arguments);
-			setTimeout(() => render_vobiz_call_badges(listview), 150);
+			const result = previous_refresh.apply(this, arguments);
+			Promise.resolve(result).then(schedule, () => {});
 			return result;
 		};
-
-		setTimeout(() => render_vobiz_call_badges(listview), 250);
+		schedule();
 	}
 
 	function render_vobiz_call_badges(listview) {
 		const docs = (listview.data || []).filter((row) => row && row.name);
 		if (!docs.length || !listview.$result) return;
-
-		listview.$result.find(".vobiz-call-count").addClass("hidden").text("0");
-
+		const names = docs.map((row) => row.name);
+		const key = JSON.stringify(names);
+		if (listview.__vobiz_pending?.key === key) return;
+		const request = { key };
+		listview.__vobiz_pending = request;
 		frappe.call({
 			method: "vobiz_ai.api.call_log.get_lead_call_badges",
-			args: { lead_names: docs.map((row) => row.name) },
+			args: { lead_names: names, summary_only: 1 },
 			callback: (response) => {
-				const badges = response.message || {};
-				docs.forEach((doc) => add_or_update_button(listview, doc, badges[doc.name] || {}));
+				if (listview.__vobiz_pending !== request || !response.message) return;
+				const current = (listview.data || []).filter((row) => row && row.name);
+				if (JSON.stringify(current.map((row) => row.name)) !== key) return;
+				current.forEach((doc) => add_or_update_button(listview, doc, response.message[doc.name] || {}));
+			},
+			always: () => {
+				if (listview.__vobiz_pending === request) delete listview.__vobiz_pending;
 			},
 		});
 	}
