@@ -15,7 +15,7 @@ class BadgeTests(TestCase):
         with (
             patch.object(frappe, "db", db),
             patch.object(frappe, "local", frappe._dict(flags=frappe._dict(in_test=True))),
-            patch.object(frappe, "get_all", return_value=[frappe._dict(name="A")]),
+            patch.object(call_log, "_badge_candidates", return_value={"A": None, "DENIED": None}),
             patch.object(frappe.utils, "now_datetime", return_value="2026-12-24 12:00:00"),
             patch.object(call_log, "_can_read_crm_lead", side_effect=lambda name: name == "A") as allowed,
             patch.object(call_log, "_lead_call_badges_cache_key"),
@@ -55,7 +55,7 @@ class BadgeTests(TestCase):
         with (
             patch.object(frappe, "db", db),
             patch.object(frappe, "get_meta"),
-            patch.object(frappe, "get_all", return_value=[frappe._dict(name="A")]),
+            patch.object(call_log, "_badge_candidates", return_value={"A": None, "B": None}),
             patch.object(frappe.utils, "now_datetime", return_value="2026-12-24 12:00:00"),
             patch.object(call_log, "_can_read_crm_lead", side_effect=lambda name: name == "A"),
             patch.object(call_log, "_lead_call_badges_cache_key", return_value="base"),
@@ -71,3 +71,45 @@ class BadgeTests(TestCase):
             self.assertFalse(db.get_value.call_args.kwargs["wait"])
             db.set_value.assert_not_called()
             db.commit.assert_not_called()
+
+    def test_empty_page_uses_one_indexed_probe_without_document_loads(self):
+        db = MagicMock()
+        db.sql.return_value = []
+        with (patch.object(frappe, "db", db),
+              patch.object(call_log, "_can_read_crm_lead") as check,
+              patch.object(call_log, "_cache_get") as cache):
+            result = call_log.get_lead_call_badges(["A", "A", "B"], 1)
+        self.assertEqual(result, {})
+        db.sql.assert_called_once()
+        query, values = db.sql.call_args.args
+        self.assertIn("EXISTS", query)
+        self.assertIn("log.crm_lead = lead.name", query)
+        self.assertEqual(values["names"], ("A", "B"))
+        check.assert_not_called()
+        cache.assert_not_called()
+
+    def test_cache_hit_requires_current_read_access_and_seen_timestamp(self):
+        db = MagicMock()
+        db.sql.return_value = [
+            frappe._dict(name="A", vobiz_calls_seen_at="2026-12-29 10:00:00"),
+            frappe._dict(name="B", vobiz_calls_seen_at=None),
+        ]
+        cached = {"A": {"notification_count": 1}}
+        with (patch.object(frappe, "db", db),
+              patch.object(call_log, "_can_read_crm_lead", side_effect=[True, False, False, False]) as check,
+              patch.object(call_log, "_lead_call_badges_cache_key", return_value="lead-key") as key,
+              patch.object(call_log, "_cache_get", return_value=cached) as cache):
+            self.assertEqual(call_log.get_lead_call_badges('["A","B","C"]', 1), cached)
+            self.assertEqual(call_log.get_lead_call_badges('["A","B","C"]', 1), {})
+        key.assert_called_once_with(["A"], {"A": "2026-12-29 10:00:00"})
+        cache.assert_called_once_with("lead-key:summary")
+        self.assertEqual([args.args[0] for args in check.call_args_list], ["A", "B", "A", "B"])
+
+    def test_badge_probe_respects_request_limit_and_permission_failure(self):
+        db = MagicMock()
+        db.sql.return_value = [frappe._dict(name="L0")]
+        with (patch.object(frappe, "db", db),
+              patch.object(call_log, "_can_read_crm_lead", side_effect=frappe.PermissionError)):
+            self.assertEqual(call_log.get_lead_call_badges([f"L{i}" for i in range(105)]), {})
+        db.sql.assert_called_once()
+        self.assertEqual(db.sql.call_args.args[1]["names"], tuple(f"L{i}" for i in range(100)))

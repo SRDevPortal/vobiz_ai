@@ -157,6 +157,23 @@ def _cache_set(key: str, value) -> None:
 		pass
 
 
+def _badge_candidates(names: list[str]) -> dict:
+	"""A lead without any calls cannot contribute to either badge response."""
+	rows = frappe.db.sql(
+		"""
+		SELECT lead.name, lead.vobiz_calls_seen_at
+		FROM `tabCRM Lead` lead
+		WHERE lead.name IN %(names)s
+		  AND EXISTS (
+			SELECT 1 FROM `tabVobiz Call Log` log WHERE log.crm_lead = lead.name
+		  )
+		""",
+		{"names": tuple(names)},
+		as_dict=True,
+	)
+	return {row.name: row.vobiz_calls_seen_at for row in rows}
+
+
 @frappe.whitelist()
 def get_lead_call_badges(lead_names=None, summary_only=False):
 	if isinstance(lead_names, str):
@@ -164,28 +181,29 @@ def get_lead_call_badges(lead_names=None, summary_only=False):
 			lead_names = json.loads(lead_names)
 		except Exception:
 			lead_names = [lead_names]
-	lead_names = [name for name in (lead_names or []) if name]
-	if not lead_names:
+	if not isinstance(lead_names, (tuple, list)):
+		return {}
+	lead_names = [item for item in lead_names if item][:100]
+	names = list(dict.fromkeys(name for name in lead_names if isinstance(name, str)))
+	if not names:
 		return {}
 
-	allowed = []
-	for name in dict.fromkeys(n for n in lead_names[:100] if isinstance(n, str)):
+	# Candidate selection grants no access. Recheck document permission on
+	# every request, including cache hits, before reading any badge data.
+	candidates = _badge_candidates(names)
+	seen_at = {}
+	for name in names:
+		if name not in candidates:
+			continue
 		try:
 			if _can_read_crm_lead(name):
-				allowed.append(name)
+				seen_at[name] = candidates[name]
 		except Exception:
 			continue
-	if not allowed:
+	if not seen_at:
 		return {}
 
-	seen_at = {
-		row.name: row.vobiz_calls_seen_at
-		for row in frappe.get_all(
-			"CRM Lead",
-			filters={"name": ["in", allowed]},
-			fields=["name", "vobiz_calls_seen_at"],
-		)
-	}
+	allowed = list(seen_at)
 	summary_only = bool(frappe.utils.cint(summary_only))
 	cache_key = _lead_call_badges_cache_key(allowed, seen_at)
 	if summary_only:
